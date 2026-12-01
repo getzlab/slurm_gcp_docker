@@ -23,6 +23,14 @@ ZONE=$(basename $(curl -H "Metadata-Flavor: Google" http://metadata.google.inter
 # run separate daemon to automatically resize boot disk
 /sgcpd/slurm_gcp_docker/worker_boot_disk_resize.sh &
 
+# For the controller check at the end of the loop: the Slurm configuration on the
+# NFS share, the copy of it on this node's own disk that the check uses, and how
+# many checks in a row the controller may miss before this node deletes itself.
+SHARE_SLURM_CONF=$SLURM_CONF
+HEARTBEAT_SLURM_CONF=/var/spool/slurm/heartbeat_slurm.conf
+CONTROLLER_MISSES=0
+CONTROLLER_MISSES_MAX=3
+
 PODMAN_SLOW=0
 while true; do
 	# check if Podman is responsive. Under heavy disk I/O, starting podman alone
@@ -56,13 +64,50 @@ while true; do
 		gcloud compute instances delete $HOSTNAME --zone $ZONE --quiet
 	fi
 
-	# check if controller is responding; self-destruct if not
-	timeout 30 bash -c 'scontrol ping | grep -q "is DOWN"'
-	RC=$?
-	if [[ $RC == 124 || $RC == 0 ]]; then # 124 -> timeout; 0 -> grep succeeded
-		timeout 1 bash -c "echo \"`date` self-destructing due to nonresponsive controller\""
-		gcloud compute instances delete $HOSTNAME --zone $ZONE --quiet
+	# check if controller is responding; self-destruct if not.
+	#
+	# The check must not depend on the NFS share. scontrol reads the Slurm
+	# configuration, which is on the share, and on a hard mount that read blocks
+	# for as long as the share is slow. So the check timed out with slurmctld
+	# answering in milliseconds, and one timeout was enough: when two dozen
+	# workflows began writing to the share together, every node whose check fell
+	# in those minutes deleted itself with eight tasks running (2026-12-01: 26 of
+	# about 70 nodes on one controller, and the same on four others). Slurm
+	# requeued the tasks, since nothing tells it of a node that deletes itself
+	# but SlurmdTimeout.
+	#
+	# The ping therefore uses the copy of the configuration on this node's own
+	# disk, which leaves it a network call to slurmctld and nothing else. The
+	# copy is refreshed when the share answers in time, and kept when it does
+	# not. With no copy yet, nothing can be said about the controller.
+	#
+	# And one miss is not enough: the node deletes itself once the controller has
+	# not answered CONTROLLER_MISSES_MAX checks in a row, about a minute apart. A
+	# node that outlives a controller that is really gone by those minutes costs
+	# far less than a node deleted under its tasks.
+	timeout 10 cp -f "$SHARE_SLURM_CONF" "$HEARTBEAT_SLURM_CONF.new" 2> /dev/null && \
+	  mv -f "$HEARTBEAT_SLURM_CONF.new" "$HEARTBEAT_SLURM_CONF"
+	if [ -f "$HEARTBEAT_SLURM_CONF" ]; then
+		# every scontrol call of this script, from here on
+		export SLURM_CONF=$HEARTBEAT_SLURM_CONF
+		timeout 30 bash -c 'scontrol ping | grep -q "is DOWN"'
+		RC=$?
+	else
+		RC=1
 	fi
+	if [[ $RC == 124 || $RC == 0 ]]; then # 124 -> timeout; 0 -> grep succeeded
+		CONTROLLER_MISSES=$(( CONTROLLER_MISSES + 1 ))
+		# the log is on the share too, so a line may not get written
+		timeout 1 bash -c "echo \"`date` controller $([ $RC == 124 ] && echo "did not answer in 30 s" || echo "is DOWN") ($CONTROLLER_MISSES in a row)\""
+		if [ $CONTROLLER_MISSES -ge $CONTROLLER_MISSES_MAX ]; then
+			timeout 1 bash -c "echo \"`date` self-destructing due to nonresponsive controller\""
+			gcloud compute instances delete $HOSTNAME --zone $ZONE --quiet
+		fi
+		# look again soon, not after the full interval
+		sleep 60
+		continue
+	fi
+	CONTROLLER_MISSES=0
 
 	sleep 300
 done

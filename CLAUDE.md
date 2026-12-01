@@ -32,7 +32,7 @@ Entrypoint: `slurm_gcp_docker/docker_entrypoint_controller.sh`
 ```
 slurm_gcp_docker/
 ├── Dockerfile                         # main image definition
-├── VERSION                            # current: 0.18.8
+├── VERSION                            # current: 0.18.9
 ├── build_master_images.py             # builds and pushes the Docker image to GCR
 ├── provision_server.py                # provisions the SLURM controller VM
 ├── setup_remote.py                    # sets up remote user environment
@@ -50,6 +50,24 @@ slurm_gcp_docker/
 │   └── jupyternotebook.service        # systemd: Jupyter
 └── podman_conf/                       # Podman config for running jobs in containers
 ```
+
+## Worker heartbeat (`container_heartbeat.sh`)
+
+Runs in every worker container, a pass about every five minutes. A node deletes itself
+when podman has timed out twice in a row, its root disk is full, a disk failed to attach,
+or the controller has not answered three checks in a row, about a minute apart.
+
+- The controller check is `scontrol ping` with a copy of `slurm.conf` on the node's own
+  disk (`/var/spool/slurm/heartbeat_slurm.conf`, refreshed each pass under a 10 s timeout
+  and kept when the share is slow). `SLURM_CONF` is on the NFS share, and read from there
+  a slow share looked like a dead controller: on 2026-12-01, when two dozen workflows
+  began writing to the share together, a third of each cluster's nodes deleted themselves
+  on a single 30 s timeout, with slurmctld answering in milliseconds.
+- Slurm is told of a preempted node by `worker_shutdown_script.sh`, but of a node that
+  deleted itself only by `SlurmdTimeout` (48 s). That is why the timeout is short: its
+  tasks are requeued a minute or two after the node goes.
+- The script's log is on the share too (`/mnt/nfs/clust_logs/<node>.heartbeat.log`), so
+  a line written while the share is stalled may be lost.
 
 ## Building the Image
 
