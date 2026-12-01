@@ -54,8 +54,14 @@ slurm_gcp_docker/
 ## Worker heartbeat (`container_heartbeat.sh`)
 
 Runs in every worker container, a pass about every five minutes. A node deletes itself
-when podman has timed out twice in a row, its root disk is full, a disk failed to attach,
-or the controller has not answered three checks in a row, about a minute apart.
+when podman has timed out twice in a row, a disk failed to attach, the controller has
+not answered three checks in a row (about a minute apart), or its root filesystem has
+under 5% free.
+
+- The last is a backstop, not the normal course: the heartbeat starts
+  `worker_boot_disk_resize.sh`, which looks every 10 s and grows the boot disk, its
+  partition and its filesystem by 60% whenever less than 30% is free. The filesystem
+  gets to 5% only if a resize fails or cannot keep up.
 
 - The controller check is `scontrol ping` with a copy of `slurm.conf` on the node's own
   disk (`/var/spool/slurm/heartbeat_slurm.conf`, refreshed each pass under a 10 s timeout
